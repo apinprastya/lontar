@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { makeConnection } from '../../test/mockBindings'
-import { connectionColor, connectionSummary, effectiveAIAccess, isFileBased, sshBadgeTitle, sshChain } from './types'
+import { cloudSqlEnabled, connectionColor, connectionSummary, effectiveAIAccess, isFileBased, sshBadgeTitle, sshChain, validCloudSQLInstance } from './types'
 
 describe('connection helpers', () => {
   it('summarises server and file connections', () => {
@@ -9,6 +9,25 @@ describe('connection helpers', () => {
     expect(connectionSummary(makeConnection({ host: undefined, port: undefined, database: undefined }))).toBe('')
     expect(connectionSummary(makeConnection({ kind: 'sqlite', filePath: '/tmp/a.db' }))).toBe('/tmp/a.db')
     expect(connectionSummary(makeConnection({ kind: 'sqlite', filePath: undefined }))).toBe('')
+  })
+
+  it('summarises Cloud SQL connections by instance', () => {
+    const cloudSql = { enabled: true, instance: 'proj:asia-southeast2:db' }
+    expect(connectionSummary(makeConnection({ cloudSql }))).toBe('proj:asia-southeast2:db/shop')
+    expect(connectionSummary(makeConnection({ cloudSql: { enabled: true }, database: '' }))).toBe('')
+    // Disabled: host and port as usual.
+    expect(connectionSummary(makeConnection({ cloudSql: { ...cloudSql, enabled: false } }))).toBe('db.example.com:5432/shop')
+    expect(cloudSqlEnabled({ kind: 'sqlite', cloudSql })).toBe(false)
+    expect(cloudSqlEnabled({ kind: 'mysql', cloudSql })).toBe(true)
+    expect(cloudSqlEnabled({ kind: 'mysql' })).toBe(false)
+  })
+
+  it('checks Cloud SQL instance connection names', () => {
+    expect(validCloudSQLInstance('proj:asia-southeast2:db-1')).toBe(true)
+    expect(validCloudSQLInstance('example.com:proj:us-east1:main')).toBe(true)
+    expect(validCloudSQLInstance('proj:region')).toBe(false)
+    expect(validCloudSQLInstance('10.0.0.3')).toBe(false)
+    expect(validCloudSQLInstance('Proj:r:i')).toBe(false)
   })
 
   it('picks the explicit colour, then the tag colour', () => {

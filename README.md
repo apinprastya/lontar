@@ -630,6 +630,49 @@ A mode other than Default **wins over** any `sslmode`/`tls` driver option. A
 client certificate needs both the certificate and the key file (PEM). Use
 **Browse…** or type the paths (`~` is expanded).
 
+## Google Cloud SQL
+
+The **Cloud SQL** tab connects PostgreSQL, MySQL and MariaDB connections to a
+[Google Cloud SQL](https://cloud.google.com/sql) instance with Google's
+[Cloud SQL Go Connector](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector),
+the library behind the Cloud SQL Auth Proxy. You do not need to run the proxy
+or download certificates.
+
+- **Instance** is the instance connection name, `project:region:instance`
+  (on the instance's *Overview* page in the Google Cloud console).
+- **IP address**: *Private IP* (default), *Public IP* or *Private Service
+  Connect*.
+- **Google credentials:** without a **Credentials file**, Lontar uses
+  Application Default Credentials. Run `gcloud auth application-default login`
+  once, or set `GOOGLE_APPLICATION_CREDENTIALS`. A **Credentials file** is a
+  service account key (JSON; `~` is expanded). The account needs the *Cloud
+  SQL Client* role.
+- **Log in with IAM** uses automatic IAM database authentication: the
+  database password is not used, and **User** is the IAM principal (your
+  Google account email, or a service account's email without
+  `.gserviceaccount.com`). The instance must have the
+  `cloudsql.iam_authentication` flag on, and the principal must be added as an
+  IAM database user.
+- The connector encrypts the connection with short-lived certificates, so
+  **Host**, **Port** and the **SSL** tab are not used while Cloud SQL is on.
+  The sidebar shows a **Cloud SQL** badge.
+- The connector's built-in metrics export to Google Cloud Monitoring is
+  turned off. Certificates are fetched when a connection is opened (no
+  background refresh while the app is idle).
+
+**Private IP.** The connector handles sign-in and encryption, not the
+network. A private IP is reachable only from inside the instance's VPC. Your
+computer must either be on a VPN or Interconnect into that VPC, or connect
+through a VM in it with the **SSH** tab (jump hosts work too). With SSH, the
+connector's connection is a channel of the tunnel to the instance's IP on
+**port 3307** (the Cloud SQL server-side proxy; allow it in the VPC firewall
+from the bastion). The calls to the Cloud SQL Admin API that fetch
+certificates still go from your computer over HTTPS. Both badges are shown.
+
+**Test** goes through the connector (and the tunnel). Errors start with
+"Cloud SQL:" and say when no Google credentials were found, or when the
+instance has no IP of the chosen type.
+
 ## Driver options
 
 The **Advanced** tab (PostgreSQL, MySQL, MariaDB) takes extra driver options
@@ -924,8 +967,9 @@ fallback copy is then removed. On macOS and Windows there is no fallback, and
 keychain errors are reported.
 
 Deleting a connection also deletes its saved passwords. `connections.json` is
-at schema version 3 (M6); jump hosts are an optional `ssh.jumps` list in the
-same version, so connections without them are unchanged. Older files are upgraded on the next save, and a file
+at schema version 3 (M6); jump hosts are an optional `ssh.jumps` list and
+Cloud SQL an optional `cloudSql` object in the same version, so connections
+without them are unchanged. Older files are upgraded on the next save, and a file
 from a newer Lontar is refused rather than overwritten.
 
 ### Upgrading from dbedit

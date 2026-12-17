@@ -255,6 +255,9 @@ func TestConnectTimeoutFollowsSettings(t *testing.T) {
 	if got := sessions.ConnectTimeout(); got != 15*time.Second {
 		t.Fatalf("default = %v", got)
 	}
+	if sessions.Tunnels == nil || sessions.CloudSQL == nil {
+		t.Fatal("SSH tunnels or Cloud SQL connectors not wired")
+	}
 	svc, stop := idleDisconnect(sessions, services.NewEditorService(sessions, all.Registry(), nil), st, timeouts, WailsEmitter{})
 	defer stop()
 	v := settings.Defaults()

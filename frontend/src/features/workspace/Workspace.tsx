@@ -313,6 +313,11 @@ function WorkspaceView({
                     SSH
                   </span>
                 )}
+                {session.cloudSql && (
+                  <span className="ssh-badge" title={`Connected through the Cloud SQL connector: ${connection?.cloudSql?.instance ?? ''}`} data-testid="cloudsql-badge">
+                    Cloud SQL
+                  </span>
+                )}
               </>
             }
           />

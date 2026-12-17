@@ -39,6 +39,39 @@ export enum AIAccess {
 };
 
 /**
+ * CloudSQLConfig connects to a Google Cloud SQL instance through the Cloud
+ * SQL Go Connector instead of a host and port. The connector encrypts the
+ * connection itself, so the SSL settings do not apply. With SSH enabled,
+ * the connector's connections go through the tunnel (for a private IP
+ * reached through a bastion in the VPC).
+ */
+export interface CloudSQLConfig {
+    "enabled": boolean;
+
+    /**
+     * Instance is the instance connection name (project:region:instance).
+     */
+    "instance"?: string;
+
+    /**
+     * IPType is "private" (default), "public" or "psc".
+     */
+    "ipType"?: string;
+
+    /**
+     * IAMAuth logs in with the Google identity (automatic IAM database
+     * authentication); the database password is not used.
+     */
+    "iamAuth"?: boolean;
+
+    /**
+     * CredentialsFile is a service account key file (JSON, "~" is
+     * expanded); empty uses Application Default Credentials.
+     */
+    "credentialsFile"?: string;
+}
+
+/**
  * Connection is a saved connection. It never contains a password;
  * HasPassword reports whether one is kept in the SecretStore.
  */
@@ -78,6 +111,12 @@ export interface Connection {
      */
     "ssh"?: SSHConfig | null;
     "ssl"?: SSLConfig | null;
+
+    /**
+     * CloudSQL, when enabled, replaces Host, Port and SSL (see
+     * CloudSQLConfig).
+     */
+    "cloudSql"?: CloudSQLConfig | null;
 
     /**
      * HasPassword is maintained by Store (values passed to Save are

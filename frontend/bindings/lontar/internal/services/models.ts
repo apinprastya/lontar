@@ -206,6 +206,11 @@ export interface SessionInfo {
      * Tunneled reports a connection through an SSH tunnel.
      */
     "tunneled": boolean;
+
+    /**
+     * CloudSQL reports a connection through the Cloud SQL connector.
+     */
+    "cloudSql": boolean;
 }
 
 /**
