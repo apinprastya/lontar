@@ -26,9 +26,10 @@ import (
 )
 
 // PublicKey is the base64 ed25519 public key that release checksums are
-// signed with. Generate the pair with `go -C tools run ./updatesign keygen`
-// (see README "Releasing"); the private key is the UPDATE_SIGNING_KEY
-// secret. Empty disables installing (checking still works).
+// signed with. Release builds stamp it with -ldflags (the Taskfile's
+// UPDATE_PUBLIC_KEY), derived in CI from the UPDATE_SIGNING_KEY secret by
+// `go -C tools run ./updatesign pubkey`; see README "Releasing". Empty
+// (local and development builds) disables installing; checking still works.
 var PublicKey = ""
 
 // Repo is the GitHub repository releases are published to.

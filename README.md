@@ -1179,15 +1179,23 @@ Signing is optional; each step is skipped when its secrets are missing:
 go -C tools run ./updatesign keygen
 ```
 
-Paste the public key into `PublicKey` in `internal/update/update.go` and
-commit it. Store the private key as the `UPDATE_SIGNING_KEY` secret, and keep
-an offline backup: if it is lost, installed versions can no longer update
-themselves. The release job signs `SHA256SUMS` and checks the signature
-against the committed public key. Without the secret the release is still
-published, but a warning says that it cannot be installed from inside Lontar.
-A build with an empty `PublicKey` can check for updates but never installs
-one. To check a release by hand, run
+Store the private key as the `UPDATE_SIGNING_KEY` secret, and keep an
+offline backup: if it is lost, installed versions can no longer update
+themselves. Nothing is committed: each build job derives the public key from
+the secret (`go -C tools run ./updatesign pubkey`), stamps it into the app
+(`UPDATE_PUBLIC_KEY`, passed to `-ldflags` by the Taskfile) and fails if the
+built binary does not contain it. The release job signs `SHA256SUMS` and
+verifies the signature against the same public key. Without the secret the
+release is still published, but a warning says that it cannot be installed
+from inside Lontar. A build without the key (local and development builds,
+or `UPDATE_PUBLIC_KEY` unset) can check for updates but never installs one.
+To stamp it in a local build, run
+`UPDATE_PUBLIC_KEY=<public key> wails3 build`. To check a release by hand, run
 `go -C tools run ./updatesign verify <public key> SHA256SUMS SHA256SUMS.sig`.
+
+Releases up to 26.11.8 were built without the key, so they cannot install
+updates: update those installations once by hand (download the new
+`.dmg`, installer or AppImage); later releases then update themselves.
 
 Windows signs `lontar.exe` before it goes into the installer, then the
 installer (`build/windows/sign.ps1`, signtool, SHA-256 + RFC 3161 timestamp).
