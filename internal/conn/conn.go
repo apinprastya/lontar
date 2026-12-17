@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"lontar/internal/cloudsql"
 	"lontar/internal/driver"
 	"lontar/internal/sshtunnel"
 	"lontar/internal/store"
@@ -44,6 +45,9 @@ var (
 	// ErrNoTunnels is returned when a connection uses SSH but the manager
 	// has no tunnel opener.
 	ErrNoTunnels = errors.New("SSH tunnels are not available")
+	// ErrNoCloudSQL is returned when a connection uses Cloud SQL but the
+	// manager has no Cloud SQL opener.
+	ErrNoCloudSQL = errors.New("Cloud SQL connections are not available")
 	// ErrUnknownDatabase is returned by UseDatabase for a database that is
 	// not in the server's database list.
 	ErrUnknownDatabase = errors.New("database not found")
@@ -88,6 +92,42 @@ func SSHTunnels(d *sshtunnel.Dialer) TunnelOpener {
 	}
 }
 
+// CloudSQLOpener opens a Cloud SQL connector for one instance. dial, when
+// not nil, carries the connector's connections (the SSH tunnel's dialer).
+// The returned Tunnel's Dial ignores its address.
+type CloudSQLOpener func(ctx context.Context, cfg cloudsql.Config, dial driver.DialFunc) (Tunnel, error)
+
+// CloudSQLDialers opens connectors with cloudsql.Open. The connector keeps
+// what it builds from ctx for later certificate refreshes, so it is given
+// a context that the connect timeout does not cancel.
+func CloudSQLDialers() CloudSQLOpener {
+	return func(ctx context.Context, cfg cloudsql.Config, dial driver.DialFunc) (Tunnel, error) {
+		var df cloudsql.DialFunc
+		if dial != nil {
+			df = cloudsql.DialFunc(dial)
+		}
+		d, err := cloudsql.Open(context.WithoutCancel(ctx), cfg, df)
+		if err != nil {
+			return nil, err
+		}
+		return d, nil
+	}
+}
+
+// chain is a Cloud SQL connector dialling through an SSH tunnel: it dials
+// with the connector and closes both, the connector first.
+type chain struct {
+	cloud, ssh Tunnel
+}
+
+func (c chain) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return c.cloud.Dial(ctx, network, addr)
+}
+
+func (c chain) Close() error {
+	return errors.Join(c.cloud.Close(), c.ssh.Close())
+}
+
 // Session is an open connection. Its fields are immutable; DB is safe for
 // concurrent use. UseDatabase replaces the session (same ID) with a new
 // value, so callers should Get it again rather than keep a pointer.
@@ -108,9 +148,13 @@ type Session struct {
 	SafeMode store.SafeMode
 	// Tunneled reports a connection through an SSH tunnel.
 	Tunneled bool
+	// CloudSQL reports a connection through the Cloud SQL connector.
+	CloudSQL bool
 
-	// tunnel is the session's SSH tunnel (nil without SSH). It lives as
-	// long as the session: UseDatabase reuses it, Disconnect closes it.
+	// tunnel dials the session's connections: the SSH tunnel, the Cloud
+	// SQL connector, or both chained (nil for a direct connection). It
+	// lives as long as the session: UseDatabase reuses it, Disconnect
+	// closes it.
 	tunnel Tunnel
 	// suspended is set on the copy SuspendIdle stores: its pool (and
 	// tunnel) are closed and the next Get reopens them.
@@ -146,6 +190,9 @@ type Manager struct {
 	ConnectTimeout func() time.Duration
 	// Tunnels opens SSH tunnels; nil refuses SSH connections.
 	Tunnels TunnelOpener
+	// CloudSQL opens Cloud SQL connectors; nil refuses Cloud SQL
+	// connections.
+	CloudSQL CloudSQLOpener
 	// HomeDir expands "~" in certificate paths (default os.UserHomeDir).
 	HomeDir func() (string, error)
 
@@ -232,12 +279,14 @@ type opened struct {
 	version string
 	current string
 	tunnel  Tunnel
+	// ssh reports that tunnel goes through SSH.
+	ssh bool
 }
 
-// openDB validates c, opens it (through tun, or a new SSH tunnel when c
-// uses SSH and tun is nil), pings it and reads the server version and
-// current database. The returned DB is configured with the pool limits. A
-// tunnel opened here is closed again on failure.
+// openDB validates c, opens it (through tun, or when tun is nil a new SSH
+// tunnel and/or Cloud SQL connector, see transport), pings it and reads
+// the server version and current database. The returned DB is configured
+// with the pool limits. A tunnel opened here is closed again on failure.
 func (m *Manager) openDB(ctx context.Context, c store.Connection, sec Secrets, tun Tunnel) (_ *opened, err error) {
 	c.Normalize()
 	if err := c.Validate(); err != nil {
@@ -258,26 +307,30 @@ func (m *Manager) openDB(ctx context.Context, c store.Connection, sec Secrets, t
 			return nil, err
 		}
 	}
-	switch {
-	case tun != nil:
-		cfg.Dial = tun.Dial
-	case c.SSHEnabled():
-		if m.Tunnels == nil {
-			return nil, ErrNoTunnels
-		}
-		tun, err = m.Tunnels(ctx, sshConfig(c, sec))
-		if err != nil {
+	ssh := tun != nil && c.SSHEnabled()
+	if tun == nil {
+		if tun, err = m.transport(ctx, c, sec); err != nil {
 			return nil, err
 		}
-		opened := tun
-		defer func() {
-			if err != nil {
-				_ = opened.Close()
-			}
-		}()
+		if tun != nil {
+			ssh = c.SSHEnabled()
+			opened := tun
+			defer func() {
+				if err != nil {
+					_ = opened.Close()
+				}
+			}()
+		}
+	}
+	if tun != nil {
 		cfg.Dial = tun.Dial
 	}
-	db, err := d.Open(ctx, cfg, sec.Password)
+	password := sec.Password
+	if c.CloudSQLEnabled() && c.CloudSQL.IAMAuth {
+		// The connector logs in with the Google identity.
+		password = ""
+	}
+	db, err := d.Open(ctx, cfg, password)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +352,59 @@ func (m *Manager) openDB(ctx context.Context, c store.Connection, sec Secrets, t
 	if cerr != nil {
 		current = c.Database
 	}
-	return &opened{db: db, version: version, current: current, tunnel: tun}, nil
+	return &opened{db: db, version: version, current: current, tunnel: tun, ssh: ssh}, nil
+}
+
+// transport opens what c's connections go through: its SSH tunnel, its
+// Cloud SQL connector (dialling through the tunnel when both are set), or
+// nothing (nil) for a direct connection.
+func (m *Manager) transport(ctx context.Context, c store.Connection, sec Secrets) (Tunnel, error) {
+	var tun Tunnel
+	if c.SSHEnabled() {
+		if m.Tunnels == nil {
+			return nil, ErrNoTunnels
+		}
+		var err error
+		if tun, err = m.Tunnels(ctx, sshConfig(c, sec)); err != nil {
+			return nil, err
+		}
+	}
+	if !c.CloudSQLEnabled() {
+		return tun, nil
+	}
+	fail := func(err error) (Tunnel, error) {
+		if tun != nil {
+			_ = tun.Close()
+		}
+		return nil, err
+	}
+	if m.CloudSQL == nil {
+		return fail(ErrNoCloudSQL)
+	}
+	cfg := c.CloudSQLSettings()
+	var err error
+	if cfg.CredentialsFile, err = sshtunnel.ExpandHome(cfg.CredentialsFile, m.homeDir()); err != nil {
+		return fail(err)
+	}
+	var dial driver.DialFunc
+	if tun != nil {
+		dial = tun.Dial
+	}
+	cloud, err := m.CloudSQL(ctx, cfg, dial)
+	if err != nil {
+		return fail(err)
+	}
+	if tun == nil {
+		return cloud, nil
+	}
+	return chain{cloud: cloud, ssh: tun}, nil
+}
+
+func (m *Manager) homeDir() func() (string, error) {
+	if m.HomeDir != nil {
+		return m.HomeDir
+	}
+	return os.UserHomeDir
 }
 
 // sshConfig builds the tunnel settings of c, with its jump hosts.
@@ -333,10 +438,7 @@ func sshConfig(c store.Connection, sec Secrets) sshtunnel.Config {
 
 // expandTLS expands "~" in the certificate paths.
 func (m *Manager) expandTLS(t *driver.TLSConfig) error {
-	home := m.HomeDir
-	if home == nil {
-		home = os.UserHomeDir
-	}
+	home := m.homeDir()
 	for _, p := range []*string{&t.CAFile, &t.CertFile, &t.KeyFile} {
 		v, err := sshtunnel.ExpandHome(*p, home)
 		if err != nil {
@@ -437,7 +539,8 @@ func (m *Manager) connect(ctx context.Context, connectionID string, readOnly boo
 		ServerVersion: o.version,
 		ConnectedAt:   m.now(),
 		DB:            o.db,
-		Tunneled:      o.tunnel != nil,
+		Tunneled:      o.ssh,
+		CloudSQL:      c.CloudSQLEnabled(),
 		tunnel:        o.tunnel,
 		resume:        &sync.Mutex{},
 	}
@@ -530,7 +633,7 @@ func (m *Manager) resume(sessionID string) (*Session, error) {
 		return nil, err
 	}
 	next := *s
-	next.DB, next.ServerVersion, next.tunnel, next.Tunneled = o.db, o.version, o.tunnel, o.tunnel != nil
+	next.DB, next.ServerVersion, next.tunnel, next.Tunneled, next.CloudSQL = o.db, o.version, o.tunnel, o.ssh, c.CloudSQLEnabled()
 	if o.current != "" {
 		next.Database = o.current
 	}
@@ -709,9 +812,13 @@ func (m *Manager) UseDatabase(ctx context.Context, sessionID, database string) (
 	// Keep the session's safe mode (and so its read-only pool) even if the
 	// saved connection changed since it was opened.
 	c.SafeMode = old.SafeMode
-	// Reuse the session's tunnel, if any. A change to the saved SSH
-	// settings applies from the next connect, like safe mode.
+	// Reuse the session's tunnel and Cloud SQL connector, if any. A change
+	// to the saved SSH or Cloud SQL settings applies from the next
+	// connect, like safe mode; so does switching Cloud SQL on or off.
 	c.SSH = nil
+	if old.CloudSQL != c.CloudSQLEnabled() {
+		return nil, fmt.Errorf("the connection's Cloud SQL setting changed; reconnect to apply it")
+	}
 	o, err := m.openDB(ctx, c, sec, old.tunnel)
 	if err != nil {
 		return nil, err

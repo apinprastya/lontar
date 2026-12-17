@@ -19,6 +19,7 @@ zustand, CodeMirror 6, Glide Data Grid, cmdk).
 | `internal/services/` | Wails-bound services (the only Go API the frontend sees). Keep them thin; logic lives in the packages below |
 | `internal/conn/` | Session manager: open/close sessions, pools, TLS. Several sessions can be open at once |
 | `internal/sshtunnel/` | Connecting through an SSH bastion, optionally via up to 3 jump hosts (host keys checked on every hop against the user's `known_hosts`, read-only, and Lontar's own) |
+| `internal/cloudsql/` | Google Cloud SQL via the Cloud SQL Go Connector (`cloudsqlconn`): Google credentials, IAM login, automatic TLS. `conn` chains it after the SSH tunnel (`transport`) for private IPs behind a bastion |
 | `internal/driver/` (`postgres/`, `mysql/`, `sqlite/`, `all/`) | Per-engine dialect (quoting, placeholders) and introspection (tables, columns, structure, DDL). `objects.go`: the optional `ObjectLister` (functions, procedures, sequences, types, triggers, events for the sidebar); `ObjectDDL` must resolve the UI's `ObjectRef` with `FindObject` before touching SQL |
 | `internal/query/` | Table browsing (`browse.go`), the SQL editor runtime (`editor.go`, `execute.go`), statement classification, single-table SELECT parsing (`source.go`) |
 | `internal/ddl/` | Structure edits: validates a structured `TableChange` against fresh introspection (fingerprint stale check, `Caps` per engine/version) and builds the DDL per engine (`postgres.go`, `mysql.go`, `sqlite.go`); `Apply` runs it (one transaction on PostgreSQL/SQLite, in order on MySQL/MariaDB) |

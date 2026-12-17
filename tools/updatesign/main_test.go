@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -29,6 +31,11 @@ func TestRoundTrip(t *testing.T) {
 			return priv
 		}
 		return ""
+	}
+	// pubkey derives the keygen public key from the private key.
+	out.Reset()
+	if err := run([]string{"pubkey"}, env, &out, nil); err != nil || out.String() != pub+"\n" {
+		t.Fatalf("pubkey = %q, %v; want %q", out.String(), err, pub)
 	}
 	out.Reset()
 	if err := run([]string{"sign", sums}, env, &out, nil); err != nil {
@@ -58,15 +65,26 @@ func TestErrors(t *testing.T) {
 		{"verify", "bad", f, f}, {"verify", strings.Repeat("A", 43) + "=", filepath.Join(dir, "missing"), f},
 		{"verify", strings.Repeat("A", 43) + "=", f, filepath.Join(dir, "missing")},
 		{"verify", strings.Repeat("A", 43) + "=", f, f},
+		{"pubkey"}, {"pubkey", "x"},
 	}
 	for _, c := range cases {
 		if err := run(c, noEnv, &out, rand.Reader); err == nil {
 			t.Errorf("run(%q) succeeded", c)
 		}
 	}
-	key := func(string) string { return strings.Repeat("A", 86) + "==" }
+	// A valid key: seed of zeros with its matching public half.
+	seed := make([]byte, ed25519.SeedSize)
+	good := base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed))
+	key := func(string) string { return good }
 	if err := run([]string{"sign", filepath.Join(dir, "missing")}, key, &out, nil); err == nil {
 		t.Fatal("missing file signed")
+	}
+	// A key whose public half does not belong to its seed is refused.
+	bad := func(string) string { return strings.Repeat("A", 86) + "==" }
+	for _, c := range [][]string{{"pubkey"}, {"sign", f}} {
+		if err := run(c, bad, &out, nil); err == nil || !strings.Contains(err.Error(), "does not match its seed") {
+			t.Errorf("run(%q) with a damaged key = %v", c, err)
+		}
 	}
 	if err := run([]string{"keygen"}, nil, &out, failReader{}); err == nil {
 		t.Fatal("keygen without randomness")

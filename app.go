@@ -169,12 +169,13 @@ func hostKeys(configDir string) *sshtunnel.HostKeys {
 }
 
 // newSessions returns the session manager with its SSH tunnels (host keys
-// checked against hk). Both read the connect timeout from timeouts at every
+// checked against hk) and Cloud SQL connectors. Both read the connect timeout from timeouts at every
 // attempt.
 func newSessions(st *store.Store, drivers *driver.Registry, hk *sshtunnel.HostKeys, timeouts *services.Timeouts) *conn.Manager {
 	sessions := conn.NewManager(st, drivers)
 	sessions.ConnectTimeout = timeouts.Connect
 	sessions.Tunnels = conn.SSHTunnels(sshtunnel.New(sshtunnel.Options{HostKeys: hk, TimeoutFunc: timeouts.Connect}))
+	sessions.CloudSQL = conn.CloudSQLDialers()
 	return sessions
 }
 

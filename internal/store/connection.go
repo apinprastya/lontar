@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"lontar/internal/cloudsql"
 	"lontar/internal/driver"
 )
 
@@ -175,6 +176,37 @@ type SSLConfig struct {
 	KeyFile  string `json:"keyFile,omitempty"`
 }
 
+// Cloud SQL IP types (CloudSQLConfig.IPType).
+const (
+	CloudSQLPrivateIP = cloudsql.PrivateIP
+	CloudSQLPublicIP  = cloudsql.PublicIP
+	CloudSQLPSC       = cloudsql.PSC
+)
+
+// CloudSQLHost is the placeholder host given to the driver for a Cloud SQL
+// connection: the Cloud SQL connector dials the instance and ignores the
+// address.
+const CloudSQLHost = "cloudsql"
+
+// CloudSQLConfig connects to a Google Cloud SQL instance through the Cloud
+// SQL Go Connector instead of a host and port. The connector encrypts the
+// connection itself, so the SSL settings do not apply. With SSH enabled,
+// the connector's connections go through the tunnel (for a private IP
+// reached through a bastion in the VPC).
+type CloudSQLConfig struct {
+	Enabled bool `json:"enabled"`
+	// Instance is the instance connection name (project:region:instance).
+	Instance string `json:"instance,omitempty"`
+	// IPType is "private" (default), "public" or "psc".
+	IPType string `json:"ipType,omitempty"`
+	// IAMAuth logs in with the Google identity (automatic IAM database
+	// authentication); the database password is not used.
+	IAMAuth bool `json:"iamAuth,omitempty"`
+	// CredentialsFile is a service account key file (JSON, "~" is
+	// expanded); empty uses Application Default Credentials.
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+}
+
 // Connection is a saved connection. It never contains a password;
 // HasPassword reports whether one is kept in the SecretStore.
 type Connection struct {
@@ -204,6 +236,9 @@ type Connection struct {
 	// Optional, added in later milestones; nil means "not configured".
 	SSH *SSHConfig `json:"ssh,omitempty"`
 	SSL *SSLConfig `json:"ssl,omitempty"`
+	// CloudSQL, when enabled, replaces Host, Port and SSL (see
+	// CloudSQLConfig).
+	CloudSQL *CloudSQLConfig `json:"cloudSql,omitempty"`
 
 	// HasPassword is maintained by Store (values passed to Save are
 	// ignored). It lets the UI show "saved" without touching the keychain.
@@ -217,8 +252,20 @@ type Connection struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
-// DriverConfig converts c into the driver package's configuration.
+// DriverConfig converts c into the driver package's configuration. For
+// Cloud SQL the host is CloudSQLHost and TLS is off: the connector's
+// dialer (set by the session manager) provides the encrypted connection.
 func (c Connection) DriverConfig() driver.Config {
+	if c.CloudSQLEnabled() {
+		cfg := c.baseDriverConfig()
+		cfg.Host, cfg.Port = CloudSQLHost, 0
+		cfg.TLS = &driver.TLSConfig{Mode: driver.TLSDisable}
+		return cfg
+	}
+	return c.baseDriverConfig()
+}
+
+func (c Connection) baseDriverConfig() driver.Config {
 	return driver.Config{
 		Kind:            c.Kind,
 		Host:            c.Host,
@@ -243,6 +290,25 @@ func (c Connection) tls() *driver.TLSConfig {
 // SSHEnabled reports whether the connection goes through an SSH tunnel.
 func (c Connection) SSHEnabled() bool {
 	return c.SSH != nil && c.SSH.Enabled && !c.Kind.IsFileBased()
+}
+
+// CloudSQLEnabled reports whether the connection goes through the Cloud
+// SQL connector.
+func (c Connection) CloudSQLEnabled() bool {
+	return c.CloudSQL != nil && c.CloudSQL.Enabled && !c.Kind.IsFileBased()
+}
+
+// CloudSQLSettings returns the connector settings of c.
+func (c Connection) CloudSQLSettings() cloudsql.Config {
+	if c.CloudSQL == nil {
+		return cloudsql.Config{}
+	}
+	return cloudsql.Config{
+		Instance:        c.CloudSQL.Instance,
+		IPType:          c.CloudSQL.IPType,
+		IAMAuth:         c.CloudSQL.IAMAuth,
+		CredentialsFile: c.CloudSQL.CredentialsFile,
+	}
 }
 
 // ValidationError is returned for invalid connection settings. Its message
@@ -283,8 +349,8 @@ func (c *Connection) Normalize() {
 	}
 	if c.Kind.IsFileBased() {
 		c.Host, c.Port, c.User, c.Database = "", 0, "", ""
-		// No network: SSH and SSL do not apply.
-		c.SSH, c.SSL = nil, nil
+		// No network: SSH, SSL and Cloud SQL do not apply.
+		c.SSH, c.SSL, c.CloudSQL = nil, nil, nil
 	} else {
 		c.FilePath, c.ReadOnly, c.CreateIfMissing = "", false, false
 	}
@@ -321,6 +387,17 @@ func (c *Connection) Normalize() {
 			c.SSH = nil
 		}
 	}
+	if c.CloudSQL != nil {
+		cs := c.CloudSQL
+		cs.Instance = strings.TrimSpace(cs.Instance)
+		cs.CredentialsFile = strings.TrimSpace(cs.CredentialsFile)
+		if cs.IPType == "" {
+			cs.IPType = CloudSQLPrivateIP
+		}
+		if !cs.Enabled && cs.Instance == "" && !cs.IAMAuth && cs.CredentialsFile == "" {
+			c.CloudSQL = nil
+		}
+	}
 	if c.SSL != nil {
 		c.SSL.Mode = strings.TrimSpace(c.SSL.Mode)
 		c.SSL.CAFile = strings.TrimSpace(c.SSL.CAFile)
@@ -355,7 +432,7 @@ func (c *Connection) Validate() error {
 			return invalid("filePath", "database file is required")
 		}
 	} else {
-		if c.Host == "" {
+		if c.Host == "" && !c.CloudSQLEnabled() {
 			return invalid("host", "host is required")
 		}
 		if c.Port < 0 || c.Port > 65535 {
@@ -370,7 +447,30 @@ func (c *Connection) Validate() error {
 	if err := c.validateSSH(); err != nil {
 		return err
 	}
+	if err := c.validateCloudSQL(); err != nil {
+		return err
+	}
 	return c.validateSSL()
+}
+
+func (c *Connection) validateCloudSQL() error {
+	s := c.CloudSQL
+	if s == nil {
+		return nil
+	}
+	if !slices.Contains(cloudsql.IPTypes, s.IPType) {
+		return invalid("cloudSql.ipType", "unknown Cloud SQL IP type %q", s.IPType)
+	}
+	if !s.Enabled {
+		return nil
+	}
+	switch {
+	case s.Instance == "":
+		return invalid("cloudSql.instance", "instance connection name is required")
+	case !cloudsql.ValidInstance(s.Instance):
+		return invalid("cloudSql.instance", "instance connection name must look like project:region:instance")
+	}
+	return nil
 }
 
 func (c *Connection) validateSSH() error {
@@ -468,6 +568,10 @@ func (c Connection) clone() Connection {
 	if c.SSL != nil {
 		s := *c.SSL
 		c.SSL = &s
+	}
+	if c.CloudSQL != nil {
+		s := *c.CloudSQL
+		c.CloudSQL = &s
 	}
 	return c
 }

@@ -9,6 +9,7 @@ import JumpHosts, { afterSave, hopSecrets, toHopDrafts, toHops, validateHops, ty
 import { dialogApi, type FileFilter } from './dialogApi'
 import {
   AI_ACCESS,
+  CLOUD_SQL_IP_TYPES,
   Connection,
   DriverInfo,
   EXTRA_COLORS,
@@ -20,7 +21,9 @@ import {
   effectiveAIAccess,
   isFileBased,
   sslModes,
+  validCloudSQLInstance,
   type AIAccess,
+  type CloudSQLIPType,
   type SSHAuthMethod,
   type SSLMode,
   type Secrets,
@@ -68,6 +71,11 @@ interface Draft {
   sslCA: string
   sslCert: string
   sslKey: string
+  cloudSqlEnabled: boolean
+  cloudSqlInstance: string
+  cloudSqlIpType: CloudSQLIPType
+  cloudSqlIam: boolean
+  cloudSqlCredentials: string
   options: OptionRow[]
 }
 
@@ -79,7 +87,10 @@ export interface OptionRow {
 
 type Errors = Partial<Record<keyof Draft, string>>
 
-type FormTab = 'general' | 'ssh' | 'ssl' | 'advanced'
+/** Draft fields that hold a file path (with a Browse… button). */
+type PathKey = 'sshKeyPath' | 'sslCA' | 'sslCert' | 'sslKey' | 'cloudSqlCredentials'
+
+type FormTab = 'general' | 'cloudsql' | 'ssh' | 'ssl' | 'advanced'
 
 /** A secret field: what was typed and whether it was touched. */
 interface SecretState {
@@ -125,6 +136,11 @@ function toDraft(c: Connection | undefined, drivers: DriverInfo[]): Draft {
     sslCA: c?.ssl?.caFile ?? '',
     sslCert: c?.ssl?.certFile ?? '',
     sslKey: c?.ssl?.keyFile ?? '',
+    cloudSqlEnabled: c?.cloudSql?.enabled ?? false,
+    cloudSqlInstance: c?.cloudSql?.instance ?? '',
+    cloudSqlIpType: c?.cloudSql?.ipType || 'private',
+    cloudSqlIam: c?.cloudSql?.iamAuth ?? false,
+    cloudSqlCredentials: c?.cloudSql?.credentialsFile ?? '',
     options: Object.entries(c?.options ?? {}).flatMap(([key, value]) => (value === undefined ? [] : [{ key, value }])),
   }
 }
@@ -162,9 +178,17 @@ export function validateDraft(d: Draft): Errors {
   if (isFileBased(d.kind)) {
     if (!d.filePath.trim()) errors.filePath = 'Database file is required'
   } else {
-    if (!d.host.trim()) errors.host = 'Host is required'
-    const port = Number(d.port)
-    if (!/^\d+$/.test(d.port.trim()) || port < 1 || port > 65535) errors.port = 'Port must be between 1 and 65535'
+    if (d.cloudSqlEnabled) {
+      const instance = d.cloudSqlInstance.trim()
+      if (!instance) errors.cloudSqlInstance = 'Instance connection name is required'
+      else if (!validCloudSQLInstance(instance)) errors.cloudSqlInstance = 'Use the instance connection name: project:region:instance'
+    } else {
+      if (!d.host.trim()) errors.host = 'Host is required'
+      const port = Number(d.port)
+      if (!/^\d+$/.test(d.port.trim()) || port < 1 || port > 65535) errors.port = 'Port must be between 1 and 65535'
+      // The connector encrypts Cloud SQL connections; SSL settings are not used.
+      if (Boolean(d.sslCert.trim()) !== Boolean(d.sslKey.trim())) errors.sslKey = 'Give both the client certificate and its key'
+    }
     if (d.sshEnabled) {
       if (!d.sshHost.trim()) errors.sshHost = 'SSH host is required'
       if (!validPort(d.sshPort)) errors.sshPort = 'Port must be between 1 and 65535'
@@ -172,7 +196,6 @@ export function validateDraft(d: Draft): Errors {
       if (d.sshAuth === 'key' && !d.sshKeyPath.trim()) errors.sshKeyPath = 'Private key file is required'
       if (Object.keys(validateHops(d.sshJumps)).length) errors.sshJumps = 'Check the jump hosts'
     }
-    if (Boolean(d.sslCert.trim()) !== Boolean(d.sslKey.trim())) errors.sslKey = 'Give both the client certificate and its key'
     const optionsError = validateOptions(d.kind, d.options)
     if (optionsError) errors.options = optionsError
   }
@@ -181,6 +204,7 @@ export function validateDraft(d: Draft): Errors {
 
 /** The tab that holds a field (to show the first error). */
 function tabOf(field: keyof Draft): FormTab {
+  if (field.startsWith('cloudSql')) return 'cloudsql'
   if (field.startsWith('ssh')) return 'ssh'
   if (field.startsWith('ssl')) return 'ssl'
   if (field === 'options') return 'advanced'
@@ -224,6 +248,15 @@ function toConnection(d: Draft, initial: Connection | undefined): Connection {
         },
     options: file ? initial?.options : toOptions(d.options),
     ssl: file ? null : { mode: d.sslMode, caFile: d.sslCA.trim(), certFile: d.sslCert.trim(), keyFile: d.sslKey.trim() },
+    cloudSql: file
+      ? null
+      : {
+          enabled: d.cloudSqlEnabled,
+          instance: d.cloudSqlInstance.trim(),
+          ipType: d.cloudSqlIpType,
+          iamAuth: d.cloudSqlIam,
+          credentialsFile: d.cloudSqlCredentials.trim(),
+        },
   }
 }
 
@@ -242,6 +275,10 @@ export function safeModeForTag(tag: Tag, current: SafeMode): SafeMode {
 }
 
 const KEY_FILTERS: FileFilter[] = [{ displayName: 'All files', pattern: '*' }]
+const JSON_FILTERS: FileFilter[] = [
+  { displayName: 'Service account keys (*.json)', pattern: '*.json' },
+  { displayName: 'All files', pattern: '*' },
+]
 const CERT_FILTERS: FileFilter[] = [
   { displayName: 'Certificates and keys (*.pem, *.crt, *.key)', pattern: '*.pem;*.crt;*.cer;*.key' },
   { displayName: 'All files', pattern: '*' },
@@ -283,6 +320,8 @@ export default function ConnectionForm({
 
   const hasSavedPassword = Boolean(savedRef.current?.hasPassword)
   const file = isFileBased(draft.kind)
+  const cloud = !file && draft.cloudSqlEnabled
+  const iam = cloud && draft.cloudSqlIam
   const editing = Boolean(initial)
 
   function update<K extends keyof Draft>(key: K, value: Draft[K]) {
@@ -369,7 +408,7 @@ export default function ConnectionForm({
     }
   }
 
-  async function browse(key: 'sshKeyPath' | 'sslCA' | 'sslCert' | 'sslKey', title: string, filters: FileFilter[]) {
+  async function browse(key: PathKey, title: string, filters: FileFilter[]) {
     setPickError(null)
     try {
       const path = await pickFile(title, filters)
@@ -468,13 +507,13 @@ export default function ConnectionForm({
       </div>
     </>
   )
-  const pathField = (key: 'sshKeyPath' | 'sslCA' | 'sslCert' | 'sslKey', label: string, title: string, filters: FileFilter[], placeholder: string) => (
+  const pathField = (key: PathKey, label: string, title: string, filters: FileFilter[], placeholder: string, disabled = false) => (
     <>
       <label htmlFor={field(key)}>{label}</label>
       <div className="field">
         <div className="path-field">
-          <input {...aria(key)} className="mono" placeholder={placeholder} value={draft[key]} onChange={(e) => update(key, e.target.value)} />
-          <button type="button" onClick={() => void browse(key, title, filters)} aria-label={`Browse for ${label.toLowerCase()}`}>
+          <input {...aria(key)} className="mono" placeholder={placeholder} value={draft[key]} disabled={disabled} onChange={(e) => update(key, e.target.value)} />
+          <button type="button" disabled={disabled} onClick={() => void browse(key, title, filters)} aria-label={`Browse for ${label.toLowerCase()}`}>
             Browse…
           </button>
         </div>
@@ -502,6 +541,7 @@ export default function ConnectionForm({
             {(
               [
                 ['general', 'General'],
+                ['cloudsql', 'Cloud SQL'],
                 ['ssh', 'SSH'],
                 ['ssl', 'SSL'],
                 ['advanced', 'Advanced'],
@@ -516,9 +556,10 @@ export default function ConnectionForm({
                 onClick={() => setTab(t)}
               >
                 {label}
+                {t === 'cloudsql' && draft.cloudSqlEnabled && <span className="tab-dot" aria-label="enabled" />}
                 {t === 'ssh' && draft.sshEnabled && <span className="tab-dot" aria-label="enabled" />}
                 {t === 'advanced' && draft.options.length > 0 && <span className="tab-dot" aria-label="in use" />}
-                {t === 'ssl' && draft.sslMode && draft.sslMode !== 'disable' && <span className="tab-dot" aria-label="enabled" />}
+                {t === 'ssl' && !cloud && draft.sslMode && draft.sslMode !== 'disable' && <span className="tab-dot" aria-label="enabled" />}
               </button>
             ))}
           </div>
@@ -575,7 +616,10 @@ export default function ConnectionForm({
             )}
             <span />
             <span className="hint">
-              The database host and port are reached from the SSH server. Unknown host keys are shown for you to confirm, on every hop.
+              {cloud
+                ? 'The Cloud SQL connector reaches the instance from the SSH server, on port 3307 of its IP (allow it in the VPC firewall). Google sign-in still goes from this computer.'
+                : 'The database host and port are reached from the SSH server.'}{' '}
+              Unknown host keys are shown for you to confirm, on every hop.
             </span>
 
             <span>Jump hosts</span>
@@ -586,11 +630,79 @@ export default function ConnectionForm({
           </div>
         )}
 
+        {tab === 'cloudsql' && !file && (
+          <div className="form-grid" role="tabpanel" aria-label="Cloud SQL">
+            <span />
+            <label className="checks">
+              <input type="checkbox" checked={draft.cloudSqlEnabled} onChange={(e) => update('cloudSqlEnabled', e.target.checked)} /> Connect to a Google
+              Cloud SQL instance
+            </label>
+
+            <label htmlFor={field('cloudSqlInstance')}>Instance</label>
+            <div className="field">
+              <input
+                {...aria('cloudSqlInstance')}
+                className="mono"
+                autoComplete="off"
+                placeholder="project:region:instance"
+                value={draft.cloudSqlInstance}
+                disabled={!draft.cloudSqlEnabled}
+                onChange={(e) => update('cloudSqlInstance', e.target.value)}
+              />
+              {err('cloudSqlInstance')}
+              <span className="hint">The instance connection name, from the instance&apos;s Overview page in the Google Cloud console.</span>
+            </div>
+
+            <label htmlFor={field('cloudSqlIpType')}>IP address</label>
+            <select
+              id={field('cloudSqlIpType')}
+              value={draft.cloudSqlIpType}
+              disabled={!draft.cloudSqlEnabled}
+              onChange={(e) => update('cloudSqlIpType', e.target.value as CloudSQLIPType)}
+            >
+              {CLOUD_SQL_IP_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+
+            {pathField(
+              'cloudSqlCredentials',
+              'Credentials file',
+              'Choose a service account key file',
+              JSON_FILTERS,
+              'Application Default Credentials',
+              !draft.cloudSqlEnabled,
+            )}
+
+            <span />
+            <label className="checks">
+              <input type="checkbox" checked={draft.cloudSqlIam} disabled={!draft.cloudSqlEnabled} onChange={(e) => update('cloudSqlIam', e.target.checked)} />{' '}
+              Log in with IAM (no database password)
+            </label>
+
+            <span />
+            <span className="hint">
+              Without a key file, Lontar uses your Google sign-in from <code>gcloud auth application-default login</code>. Certificates and encryption
+              are handled for you; the host, port and SSL settings are not used. A private IP must be reachable from this computer (VPN) or through the
+              SSH tab&apos;s tunnel.
+              {draft.cloudSqlIam && ' With IAM login, the user is the IAM principal (for a service account, its email without .gserviceaccount.com).'}
+            </span>
+          </div>
+        )}
+
         {tab === 'ssl' && !file && (
           <div className="form-grid" role="tabpanel" aria-label="SSL">
+            {cloud && (
+              <>
+                <span />
+                <span className="hint">Not used: the Cloud SQL connector encrypts the connection.</span>
+              </>
+            )}
             <label htmlFor={field('sslMode')}>SSL mode</label>
             <div className="field">
-              <select id={field('sslMode')} value={draft.sslMode} onChange={(e) => update('sslMode', e.target.value as SSLMode)}>
+              <select id={field('sslMode')} value={draft.sslMode} disabled={cloud} onChange={(e) => update('sslMode', e.target.value as SSLMode)}>
                 {sslModes(draft.kind).map((m) => (
                   <option key={m.value || 'default'} value={m.value}>
                     {m.label}
@@ -603,9 +715,9 @@ export default function ConnectionForm({
                   : 'Overrides any sslmode / tls driver option.'}
               </span>
             </div>
-            {pathField('sslCA', 'CA certificate', 'Choose the CA certificate', CERT_FILTERS, '/path/to/ca.pem')}
-            {pathField('sslCert', 'Client certificate', 'Choose the client certificate', CERT_FILTERS, 'optional')}
-            {pathField('sslKey', 'Client key', 'Choose the client key', CERT_FILTERS, 'optional')}
+            {pathField('sslCA', 'CA certificate', 'Choose the CA certificate', CERT_FILTERS, '/path/to/ca.pem', cloud)}
+            {pathField('sslCert', 'Client certificate', 'Choose the client certificate', CERT_FILTERS, 'optional', cloud)}
+            {pathField('sslKey', 'Client key', 'Choose the client key', CERT_FILTERS, 'optional', cloud)}
           </div>
         )}
         {tab === 'advanced' && !file && (
@@ -709,7 +821,13 @@ export default function ConnectionForm({
               <label htmlFor={field('host')}>Host</label>
               <div className="field host-port">
                 <div className="field">
-                  <input {...aria('host')} value={draft.host} onChange={(e) => update('host', e.target.value)} />
+                  <input
+                    {...aria('host')}
+                    value={cloud ? '' : draft.host}
+                    placeholder={cloud ? `Cloud SQL: ${draft.cloudSqlInstance.trim() || 'set on the Cloud SQL tab'}` : undefined}
+                    disabled={cloud}
+                    onChange={(e) => update('host', e.target.value)}
+                  />
                   {err('host')}
                 </div>
                 <label htmlFor={field('port')} className="inline-label">
@@ -719,7 +837,8 @@ export default function ConnectionForm({
                   <input
                     {...aria('port')}
                     inputMode="numeric"
-                    value={draft.port}
+                    value={cloud ? '' : draft.port}
+                    disabled={cloud}
                     onChange={(e) => update('port', e.target.value)}
                   />
                   {err('port')}
@@ -735,7 +854,8 @@ export default function ConnectionForm({
                   id={`${uid}-password`}
                   type="password"
                   autoComplete="new-password"
-                  placeholder={hasSavedPassword && !passwordTouched ? '•••••••• saved' : ''}
+                  placeholder={iam ? 'Not used with IAM login' : hasSavedPassword && !passwordTouched ? '•••••••• saved' : ''}
+                  disabled={iam}
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value)

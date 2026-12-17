@@ -40,8 +40,21 @@ vars:
         *[!0-9.]*|"") echo "0.0.0" ;;
         *) echo "$n" ;;
       esac
-  # Linker flag that sets AppService.Version (internal/services/app.go).
-  VERSION_LDFLAGS: '-X lontar/internal/services.Version={{.VERSION}}'
+  # Public key that in-app updates check release signatures with. Release
+  # builds set UPDATE_PUBLIC_KEY to `go -C tools run ./updatesign pubkey`
+  # (derived from the UPDATE_SIGNING_KEY secret); empty leaves
+  # internal/update.PublicKey as committed, and such a build never installs
+  # updates. Only base64 characters: it ends up in -ldflags.
+  UPDATE_PUBLIC_KEY:
+    sh: |
+      k="${UPDATE_PUBLIC_KEY:-}"
+      case "$k" in
+        *[!0-9A-Za-z+/=]*) echo "invalid UPDATE_PUBLIC_KEY (expected base64)" >&2; exit 1 ;;
+      esac
+      echo "$k"
+  # Linker flags that set AppService.Version (internal/services/app.go) and,
+  # when given, the update public key.
+  VERSION_LDFLAGS: '-X lontar/internal/services.Version={{.VERSION}}{{if .UPDATE_PUBLIC_KEY}} -X lontar/internal/update.PublicKey={{.UPDATE_PUBLIC_KEY}}{{end}}'
 
 includes:
   common: ./build/Taskfile.yml

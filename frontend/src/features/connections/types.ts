@@ -29,6 +29,8 @@ export interface Connection {
   aiAccess?: AIAccess
   ssh?: SSHConfig | null
   ssl?: SSLConfig | null
+  /** Google Cloud SQL connector; when enabled it replaces host, port and SSL. */
+  cloudSql?: CloudSQLConfig | null
   /** Set by the backend; the password itself never reaches the frontend. */
   hasPassword: boolean
   /** Saved SSH password / key passphrase (flags only, never the values). */
@@ -111,6 +113,40 @@ export function sshChain(ssh: SSHConfig | null | undefined): string {
   return ['you', ...(ssh.jumps ?? []).map((h) => h.host ?? ''), ssh.host ?? ''].join(' → ')
 }
 
+export type CloudSQLIPType = 'private' | 'public' | 'psc'
+
+/**
+ * Connects through the Cloud SQL Go Connector (Google credentials,
+ * automatic TLS) instead of host and port; with SSH enabled, through the
+ * tunnel.
+ */
+export interface CloudSQLConfig {
+  enabled: boolean
+  /** Instance connection name: project:region:instance. */
+  instance?: string
+  ipType?: CloudSQLIPType
+  /** Log in with the Google identity (IAM database authentication). */
+  iamAuth?: boolean
+  /** Service account key file; empty uses Application Default Credentials. */
+  credentialsFile?: string
+}
+
+export const CLOUD_SQL_IP_TYPES: { value: CloudSQLIPType; label: string }[] = [
+  { value: 'private', label: 'Private IP' },
+  { value: 'public', label: 'Public IP' },
+  { value: 'psc', label: 'Private Service Connect' },
+]
+
+/** project:region:instance, the project optionally with a domain (store's check). */
+export function validCloudSQLInstance(s: string): boolean {
+  return /^([a-z0-9.-]+:)?[a-z][a-z0-9-]*:[a-z0-9-]+:[a-z0-9-]+$/.test(s)
+}
+
+/** Whether a connection goes through the Cloud SQL connector. */
+export function cloudSqlEnabled(c: Pick<Connection, 'kind' | 'cloudSql'>): boolean {
+  return Boolean(c.cloudSql?.enabled) && !isFileBased(c.kind)
+}
+
 export type SSLMode = '' | 'disable' | 'preferred' | 'require' | 'verify-ca' | 'verify-full'
 
 /** TLS settings; an empty mode leaves TLS to the driver options. */
@@ -172,6 +208,8 @@ export interface SessionInfo {
   safeMode?: SafeMode
   /** Connected through an SSH tunnel. */
   tunneled?: boolean
+  /** Connected through the Cloud SQL connector. */
+  cloudSql?: boolean
 }
 
 export const TAGS: { value: Tag; label: string; color: string }[] = [
@@ -209,9 +247,10 @@ export function isFileBased(kind: Kind): boolean {
   return kind === 'sqlite'
 }
 
-/** "host:port/db" for servers, the file path for SQLite. */
+/** "host:port/db" for servers, "project:region:instance/db" for Cloud SQL, the file path for SQLite. */
 export function connectionSummary(c: Connection): string {
   if (isFileBased(c.kind)) return c.filePath ?? ''
+  if (cloudSqlEnabled(c)) return (c.cloudSql?.instance ?? '') + (c.database ? `/${c.database}` : '')
   let s = c.host ?? ''
   if (c.port) s += `:${c.port}`
   if (c.database) s += `/${c.database}`

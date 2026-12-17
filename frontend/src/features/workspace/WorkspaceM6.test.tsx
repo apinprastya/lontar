@@ -133,6 +133,18 @@ describe('Workspace M6: palette, export, import, settings', () => {
     await waitFor(() => expect(api.objectDDL).toHaveBeenCalledTimes(2))
   })
 
+  it('shows a Cloud SQL badge with the instance', async () => {
+    useConnections.setState({
+      session: makeSession({ tunneled: true, cloudSql: true }),
+      connections: [makeConnection({ id: 'c1', cloudSql: { enabled: true, instance: 'acme:asia-southeast2:db' } })],
+    })
+    render(<Workspace api={api} platform="linux" editor={fakeEditorApi()} />)
+    await screen.findByRole('button', { name: /^users/ })
+    expect(screen.getByTestId('cloudsql-badge')).toHaveTextContent('Cloud SQL')
+    expect(screen.getByTestId('cloudsql-badge')).toHaveAttribute('title', 'Connected through the Cloud SQL connector: acme:asia-southeast2:db')
+    expect(screen.getByTestId('ssh-badge')).toBeInTheDocument()
+  })
+
   it('opens tables with Mod+P (data and structure) and blocks print', async () => {
     const user = userEvent.setup()
     render(<Workspace api={api} platform="linux" editor={fakeEditorApi()} />)

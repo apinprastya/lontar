@@ -55,6 +55,8 @@ type SessionInfo struct {
 	SafeMode store.SafeMode `json:"safeMode"`
 	// Tunneled reports a connection through an SSH tunnel.
 	Tunneled bool `json:"tunneled"`
+	// CloudSQL reports a connection through the Cloud SQL connector.
+	CloudSQL bool `json:"cloudSql"`
 }
 
 // ConnectionService exposes saved connections and sessions to the frontend.
@@ -220,6 +222,7 @@ func (s *ConnectionService) Connect(ctx context.Context, connectionID string) (S
 		ConnectedAt:   sess.ConnectedAt,
 		SafeMode:      sess.SafeMode,
 		Tunneled:      sess.Tunneled,
+		CloudSQL:      sess.CloudSQL,
 	}, nil
 }
 

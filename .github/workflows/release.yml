@@ -21,7 +21,8 @@ name: Release
 #     (Apple ID + app-specific password)
 #   UPDATE_SIGNING_KEY                                           in-app updates
 #     (ed25519 private key from `go -C tools run ./updatesign keygen`; signs
-#     SHA256SUMS into SHA256SUMS.sig. Without it the release cannot be
+#     SHA256SUMS into SHA256SUMS.sig, and its public key, derived in each
+#     build job, is stamped into the app. Without it the release cannot be
 #     installed from inside Lontar, only downloaded.)
 #
 # Third-party code: none. GitHub's own actions are pinned to commit SHAs.
@@ -95,6 +96,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       LONTAR_VERSION: ${{ needs.version.outputs.version }} # read by the root Taskfile
+      HAVE_UPDATE_SIGNING: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -132,8 +134,22 @@ jobs:
           echo "Taskfile VERSION: $v"
           test "$v" = "$LONTAR_VERSION"
 
+      - name: Derive the update public key
+        # Stamped into the binary by the Taskfile (UPDATE_PUBLIC_KEY), so the
+        # app can check SHA256SUMS.sig. The public key is not secret.
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: echo "UPDATE_PUBLIC_KEY=$(go -C tools run ./updatesign pubkey)" >> "$GITHUB_ENV"
+
       - name: Build packages
         run: wails3 task package:linux
+
+      - name: Check the update key is stamped
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        run: |
+          test -n "$UPDATE_PUBLIC_KEY"
+          grep -qaF -- "$UPDATE_PUBLIC_KEY" bin/lontar || { echo "::error::bin/lontar lacks the update public key; it could not install updates"; exit 1; }
 
       - name: Collect artifacts
         env:
@@ -159,6 +175,7 @@ jobs:
     env:
       LONTAR_VERSION: ${{ needs.version.outputs.version }}
       HAVE_WINDOWS_SIGNING: ${{ secrets.WINDOWS_CERT_PFX != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+      HAVE_UPDATE_SIGNING: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
     defaults:
       run:
         shell: bash
@@ -200,8 +217,22 @@ jobs:
           echo "Taskfile VERSION: $v"
           test "$v" = "$LONTAR_VERSION"
 
+      - name: Derive the update public key
+        # Stamped into the binary by the Taskfile (UPDATE_PUBLIC_KEY), so the
+        # app can check SHA256SUMS.sig. The public key is not secret.
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: echo "UPDATE_PUBLIC_KEY=$(go -C tools run ./updatesign pubkey)" >> "$GITHUB_ENV"
+
       - name: Build lontar.exe
         run: wails3 task windows:build
+
+      - name: Check the update key is stamped
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        run: |
+          test -n "$UPDATE_PUBLIC_KEY"
+          grep -qaF -- "$UPDATE_PUBLIC_KEY" bin/lontar.exe || { echo "::error::bin/lontar.exe lacks the update public key; it could not install updates"; exit 1; }
 
       - name: Sign lontar.exe
         if: env.HAVE_WINDOWS_SIGNING == 'true'
@@ -246,6 +277,7 @@ jobs:
     env:
       LONTAR_VERSION: ${{ needs.version.outputs.version }}
       HAVE_MACOS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
+      HAVE_UPDATE_SIGNING: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -276,11 +308,25 @@ jobs:
           echo "Taskfile VERSION: $v"
           test "$v" = "$LONTAR_VERSION"
 
+      - name: Derive the update public key
+        # Stamped into the binary by the Taskfile (UPDATE_PUBLIC_KEY), so the
+        # app can check SHA256SUMS.sig. The public key is not secret.
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: echo "UPDATE_PUBLIC_KEY=$(go -C tools run ./updatesign pubkey)" >> "$GITHUB_ENV"
+
       - name: Build universal lontar.app (amd64 + arm64)
         run: |
           wails3 task darwin:package:universal
           lipo -archs bin/lontar.app/Contents/MacOS/lontar
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bin/lontar.app/Contents/Info.plist
+
+      - name: Check the update key is stamped
+        if: env.HAVE_UPDATE_SIGNING == 'true'
+        run: |
+          test -n "$UPDATE_PUBLIC_KEY"
+          grep -qaF -- "$UPDATE_PUBLIC_KEY" bin/lontar.app/Contents/MacOS/lontar || { echo "::error::bin/lontar.app/Contents/MacOS/lontar lacks the update public key; it could not install updates"; exit 1; }
 
       - name: Sign lontar.app (Developer ID, hardened runtime)
         if: env.HAVE_MACOS_SIGNING == 'true'
@@ -356,13 +402,10 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           go -C tools run ./updatesign sign "$PWD/dist/SHA256SUMS" > dist/SHA256SUMS.sig
-          # The key must match the public key compiled into the app.
-          pub=$(sed -n 's/^var PublicKey = "\(.*\)"$/\1/p' internal/update/update.go)
-          if [ -n "$pub" ]; then
-            go -C tools run ./updatesign verify "$pub" "$PWD/dist/SHA256SUMS" "$PWD/dist/SHA256SUMS.sig"
-          else
-            echo "::warning::internal/update.PublicKey is empty: this build cannot install updates"
-          fi
+          # The build jobs stamped the public key derived from the same
+          # secret into the apps (and checked it is there).
+          pub=$(go -C tools run ./updatesign pubkey)
+          go -C tools run ./updatesign verify "$pub" "$PWD/dist/SHA256SUMS" "$PWD/dist/SHA256SUMS.sig"
 
       - name: Warn about unsigned updates
         if: env.HAVE_UPDATE_SIGNING != 'true'
