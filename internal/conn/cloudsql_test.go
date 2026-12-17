@@ -78,6 +78,9 @@ func newCloudEnv(t *testing.T, c store.Connection) *cloudEnv {
 	e.src = newFakeSource(c)
 	e.src.passwords[c.ID] = "dbpw"
 	e.m = NewManager(e.src, reg)
+	// Close every session before TempDir's cleanup removes the database
+	// file: Windows cannot delete a file that is still open.
+	t.Cleanup(func() { _ = e.m.DisconnectAll() })
 	e.m.HomeDir = func() (string, error) { return "/home/test", nil }
 	e.m.Tunnels = func(context.Context, sshtunnel.Config) (Tunnel, error) {
 		ft := &fakeTunnel{}
